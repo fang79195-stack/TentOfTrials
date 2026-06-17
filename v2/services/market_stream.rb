@@ -54,6 +54,7 @@ require 'em-websocket-client'
 require 'redis'
 require 'sinatra/base'
 require 'logger'
+require 'time'
 
 # ===─ Fucking Constants =================================================================================─
 
@@ -73,8 +74,14 @@ module Constants
 
   # Redis
   REDIS_CHANNEL_PREFIX = 'v2:market:'
+  REDIS_CHANNELS = {
+    trade: 'market:trades',
+    order: 'market:orders',
+    ticker: 'market:ticker',
+  }.freeze
   REDIS_POOL_SIZE      = 10     # more than enough for our shitty throughput
   REDIS_TIMEOUT        = 5      # seconds
+  REDIS_RECONNECT_MAX  = 300    # seconds
 
   # API
   API_PORT             = 8083
@@ -104,12 +111,192 @@ end
 
 $logger.info "v2 MarketStream service starting. Hold onto your butts."
 
+# ===─ Redis Pub/Sub ==========================================================================================
+
+class RedisBridge
+  attr_reader :last_ping_ms
+
+  def initialize(url: ENV.fetch('REDIS_URL', 'redis://127.0.0.1:6379/0'))
+    @url = url
+    @mutex = Mutex.new
+    @publisher = nil
+    @subscriber = nil
+    @connected = false
+    @last_ping_ms = nil
+    @reconnect_attempt = 0
+    @stopping = false
+  end
+
+  def start
+    connect_publisher
+    start_subscriber_thread
+    start_health_timer
+  end
+
+  def connected?
+    @mutex.synchronize { @connected }
+  end
+
+  def health
+    {
+      connected: connected?,
+      last_ping_ms: @mutex.synchronize { @last_ping_ms },
+    }
+  end
+
+  def publish_market_data(payload)
+    messages = payload.is_a?(Array) ? payload : [payload]
+    messages.each do |message|
+      channel = channel_for(message)
+      next unless channel
+
+      publish(channel, normalize(message))
+    end
+  end
+
+  private
+
+  def redis_client
+    Redis.new(url: @url, timeout: Constants::REDIS_TIMEOUT)
+  end
+
+  def connect_publisher
+    @mutex.synchronize do
+      @publisher&.close
+      @publisher = redis_client
+    end
+    ping
+    @mutex.synchronize do
+      @connected = true
+      @reconnect_attempt = 0
+    end
+    $logger.info 'Redis publisher connected'
+  rescue StandardError => e
+    mark_disconnected(e)
+    schedule_redis_reconnect
+  end
+
+  def start_subscriber_thread
+    Thread.new do
+      until @stopping
+        begin
+          @subscriber = redis_client
+          $logger.info "Subscribing to Redis channels: #{Constants::REDIS_CHANNELS.values.join(', ')}"
+          @subscriber.subscribe(*Constants::REDIS_CHANNELS.values) do |on|
+            on.subscribe { |_channel, count| $logger.info "Redis subscription active (#{count} channels)" }
+            on.message { |channel, message| $logger.debug "Redis pub/sub received #{channel}: #{message.bytesize} bytes" }
+          end
+        rescue StandardError => e
+          mark_disconnected(e)
+          sleep next_redis_delay
+        ensure
+          @subscriber&.close
+          @subscriber = nil
+        end
+      end
+    end.abort_on_exception = false
+  end
+
+  def start_health_timer
+    EM.add_periodic_timer(10) { ping }
+  end
+
+  def ping
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    publisher = @mutex.synchronize { @publisher }
+    publisher ||= redis_client
+    publisher.ping
+    elapsed_ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round
+    @mutex.synchronize do
+      @publisher = publisher
+      @last_ping_ms = elapsed_ms
+      @connected = true
+    end
+  rescue StandardError => e
+    mark_disconnected(e)
+    schedule_redis_reconnect
+  end
+
+  def publish(channel, payload)
+    publisher = @mutex.synchronize { @publisher }
+    return schedule_redis_reconnect unless publisher
+
+    publisher.publish(channel, JSON.generate(payload))
+  rescue StandardError => e
+    mark_disconnected(e)
+    schedule_redis_reconnect
+  end
+
+  def channel_for(message)
+    case message_type(message)
+    when 'trade'
+      Constants::REDIS_CHANNELS[:trade]
+    when 'order', 'order_update', 'orders'
+      Constants::REDIS_CHANNELS[:order]
+    when 'tick', 'ticker', 'quote'
+      Constants::REDIS_CHANNELS[:ticker]
+    end
+  end
+
+  def normalize(message)
+    data = stringify_keys(message)
+    {
+      type: message_type(data),
+      instrument: data['instrument'] || data['instrument_id'] || data['symbol'],
+      price: data['price'] || data['last_price'] || data['bid'] || data['ask'],
+      size: data['size'] || data['quantity'] || data['qty'] || data['volume'],
+      side: data['side'],
+      sequence: data['sequence'],
+      timestamp: data['timestamp'] || Time.now.utc.iso8601(3),
+      raw: data,
+    }.compact
+  end
+
+  def stringify_keys(message)
+    return message unless message.respond_to?(:each_with_object)
+
+    message.each_with_object({}) do |(key, value), result|
+      result[key.to_s] = value
+    end
+  end
+
+  def message_type(message)
+    if message.respond_to?(:[])
+      (message[:type] || message['type']).to_s
+    else
+      ''
+    end
+  end
+
+  def mark_disconnected(error)
+    @mutex.synchronize { @connected = false }
+    $logger.warn "Redis disconnected: #{error.class}: #{error.message}"
+  end
+
+  def schedule_redis_reconnect
+    return unless EM.reactor_running?
+
+    delay = next_redis_delay
+    $logger.info "Reconnecting to Redis in #{delay}s"
+    EM.add_timer(delay) { connect_publisher }
+  end
+
+  def next_redis_delay
+    @mutex.synchronize do
+      @reconnect_attempt += 1
+      [[2**(@reconnect_attempt + 2), Constants::REDIS_RECONNECT_MAX].min, 5].max
+    end
+  end
+end
+
 # ===─ Market Stream Client ==============================================================================
 
 class MarketStreamClient < EM::Connection
   attr_reader :instrument_ids, :connected
 
-  def initialize(instrument_ids, on_tick, on_error)
+  def initialize(host, port, instrument_ids, on_tick, on_error)
+    @host = host
+    @port = port
     @instrument_ids = instrument_ids
     @on_tick = on_tick
     @on_error = on_error
@@ -170,14 +357,14 @@ class MarketStreamClient < EM::Connection
 
   def process_message(msg)
     case msg[:type]
-    when 'tick'
+    when 'tick', 'ticker'
       @buffer_mutex.synchronize do
         @buffer << msg
         if @buffer.length >= 100 || (Time.now.to_f - @last_flush.to_f) >= Constants::BATCH_FLUSH_INTERVAL
           flush_buffer
         end
       end
-    when 'trade'
+    when 'trade', 'order', 'order_update'
       @on_tick&.call(msg) if @on_tick
     when 'subscription_confirmed'
       $logger.info "Subscription confirmed for #{@instrument_ids.length} instruments"
@@ -216,19 +403,18 @@ class MarketStreamClient < EM::Connection
     # v2 reconnection: exponential backoff with max. We learned. We grew.
     return if Constants::WS_MAX_RECONNECTS && @reconnect_attempt >= Constants::WS_MAX_RECONNECTS
 
-    delay = [
-      Constants::WS_RECONNECT_BASE * (2 ** @reconnect_attempt),
-      Constants::WS_RECONNECT_MAX
-    ].min
-
     @reconnect_attempt += 1
+    delay = [
+      [2**(@reconnect_attempt + 2), Constants::WS_RECONNECT_MAX].min,
+      5,
+    ].max
 
     $logger.info "Reconnecting in #{delay}s (attempt #{@reconnect_attempt})" +
       (Constants::WS_MAX_RECONNECTS ? "/#{Constants::WS_MAX_RECONNECTS}" : "")
 
     EM.add_timer(delay) do
       $logger.info "Attempting reconnection..."
-      reconnect(Constants::WS_HOST, Constants::WS_PORT)
+      reconnect(@host, @port)
     end
   end
 end
@@ -261,6 +447,11 @@ class MarketStreamAPI < Sinatra::Base
       connected: $client&.connected || false,
       subscriptions: $client&.instrument_ids&.length || 0,
     }.to_json
+  end
+
+  get '/health/redis' do
+    content_type :json
+    ($redis_bridge&.health || { connected: false, last_ping_ms: nil }).to_json
   end
 
   # Return recent ticks for an instrument
@@ -306,15 +497,22 @@ $message_count = 0
 def start_service
   EM.run do
     $logger.info "v2 EventMachine reactor started"
+    $redis_bridge = RedisBridge.new
+    $redis_bridge.start
 
     # Connect to exchange
+    exchange_host = ENV.fetch('EXCHANGE_HOST', 'localhost')
+    exchange_port = ENV.fetch('EXCHANGE_PORT', '9000').to_i
     $client = EM.connect(
-      ENV.fetch('EXCHANGE_HOST', 'localhost'),
-      ENV.fetch('EXCHANGE_PORT', '9000').to_i,
+      exchange_host,
+      exchange_port,
       MarketStreamClient,
+      exchange_host,
+      exchange_port,
       ENV.fetch('INSTRUMENTS', 'BTC/USD,ETH/USD').split(','),
       ->(data) {
         $message_count += data.is_a?(Array) ? data.length : 1
+        $redis_bridge&.publish_market_data(data)
       },
       ->(error) {
         $logger.error "Market stream error: #{error.message}"
