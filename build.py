@@ -79,6 +79,34 @@ class Module:
     build_dir: Optional[Path] = None
     env: Optional[dict[str, str]] = None
 
+
+@dataclass
+class ModuleBuildResult:
+    name: str
+    language: str
+    success: bool
+    elapsed: float
+    output: str
+    binary: Optional[str]
+    command: list[str]
+    started_at: str
+    finished_at: str
+    exit_code: int
+    build_mode: str
+
+    def timing_entry(self) -> dict[str, object]:
+        return {
+            "module": self.name,
+            "language": self.language,
+            "command": " ".join(self.command),
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "elapsed_seconds": round(self.elapsed, 3),
+            "exit_code": self.exit_code,
+            "status": "PASS" if self.success else "FAIL",
+            "build_mode": self.build_mode,
+        }
+
 MODULES = [
     Module(
         name="backend",
@@ -305,7 +333,7 @@ def build_module(
     module: Module,
     release: bool = False,
     verbose: bool = False,
-) -> tuple[bool, float, str]:
+) -> ModuleBuildResult:
 
     print(f"\n  {color('▸', Colors.CYAN)} Building {color(module.name, Colors.BOLD)} ({module.language})...")
 
@@ -313,15 +341,41 @@ def build_module(
     if module.env:
         env.update(module.env)
 
+    build_mode = "incremental" if module.build_dir is not None and module.build_dir.exists() else "clean"
     start = time.time()
+    started_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    command = list(module.build_cmd)
+
+    def result(
+        success: bool,
+        output: str,
+        exit_code: int,
+        command_override: Optional[list[str]] = None,
+    ) -> ModuleBuildResult:
+        finished_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        elapsed = time.time() - start
+        return ModuleBuildResult(
+            name=module.name,
+            language=module.language,
+            success=success,
+            elapsed=elapsed,
+            output=output,
+            binary=None,
+            command=command_override or command,
+            started_at=started_at,
+            finished_at=finished_at,
+            exit_code=exit_code,
+            build_mode=build_mode,
+        )
 
     if module.name == "frontend":
         node_modules = module.dir / "node_modules"
         if not node_modules.exists():
             print(f"       {color('npm install...', Colors.GRAY)}")
+            install_cmd = ["npm", "install"]
             try:
                 install_result = subprocess.run(
-                    ["npm", "install"],
+                    install_cmd,
                     cwd=str(module.dir),
                     capture_output=not verbose,
                     text=True,
@@ -329,17 +383,25 @@ def build_module(
                     env={k: v for k, v in env.items() if k != "NODE_ENV"},
                 )
                 if install_result.returncode != 0:
-                    return False, time.time() - start, f"npm install failed:\n{install_result.stderr}"
+                    return result(
+                        False,
+                        f"npm install failed:\n{install_result.stderr}",
+                        install_result.returncode,
+                        install_cmd,
+                    )
             except subprocess.TimeoutExpired:
-                return False, time.time() - start, "npm install TIMEOUT (120s)"
+                return result(False, "npm install TIMEOUT (120s)", 124, install_cmd)
 
     if module.name == "engine":
 
         build_type = "Release" if release else "Debug"
+        cfg_cmd = [
+            "cmake", "-S", ".", "-B", "build",
+            f"-DCMAKE_BUILD_TYPE={build_type}",
+        ]
         try:
             cfg_result = subprocess.run(
-                ["cmake", "-S", ".", "-B", "build",
-                 f"-DCMAKE_BUILD_TYPE={build_type}"],
+                cfg_cmd,
                 cwd=str(module.dir),
                 capture_output=True,
                 text=True,
@@ -347,9 +409,9 @@ def build_module(
                 env=env,
             )
         except subprocess.TimeoutExpired:
-            return False, time.time() - start, "CMake configure TIMEOUT (120s)"
+            return result(False, "CMake configure TIMEOUT (120s)", 124, cfg_cmd)
         except FileNotFoundError as e:
-            return False, 0, f"Command not found: {e}"
+            return result(False, f"Command not found: {e}", 127, cfg_cmd)
         if cfg_result.returncode != 0:
             output_lines = []
             if cfg_result.stdout:
@@ -357,18 +419,19 @@ def build_module(
             if cfg_result.stderr:
                 output_lines.append(cfg_result.stderr.strip())
             output = "\n".join(output_lines)
-            return False, time.time() - start, (
-                f"CMake configure failed:\n{output}")
+            return result(False, f"CMake configure failed:\n{output}", cfg_result.returncode, cfg_cmd)
         if verbose:
             print(f"       {color('cmake configured', Colors.GRAY)}")
         cmd = ["cmake", "--build", "build"]
         if release:
             cmd.append("--config")
             cmd.append("Release")
+        command = cfg_cmd + ["&&"] + cmd
     else:
         cmd = list(module.build_cmd)
         if release and module.name == "backend":
             cmd.append("--release")
+        command = cmd
 
     try:
         result = subprocess.run(
@@ -380,11 +443,36 @@ def build_module(
             timeout=300,
         )
     except subprocess.TimeoutExpired:
-        return False, time.time() - start, "BUILD TIMEOUT (300s)"
+        return ModuleBuildResult(
+            name=module.name,
+            language=module.language,
+            success=False,
+            elapsed=time.time() - start,
+            output="BUILD TIMEOUT (300s)",
+            binary=None,
+            command=command,
+            started_at=started_at,
+            finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            exit_code=124,
+            build_mode=build_mode,
+        )
     except FileNotFoundError as e:
-        return False, 0, f"Command not found: {e}"
+        return ModuleBuildResult(
+            name=module.name,
+            language=module.language,
+            success=False,
+            elapsed=time.time() - start,
+            output=f"Command not found: {e}",
+            binary=None,
+            command=command,
+            started_at=started_at,
+            finished_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            exit_code=127,
+            build_mode=build_mode,
+        )
 
     elapsed = time.time() - start
+    finished_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
     output_lines = []
 
     if result.stdout:
@@ -395,7 +483,19 @@ def build_module(
     output = "\n".join(output_lines)
     success = result.returncode == 0
 
-    return success, elapsed, output
+    return ModuleBuildResult(
+        name=module.name,
+        language=module.language,
+        success=success,
+        elapsed=elapsed,
+        output=output,
+        binary=None,
+        command=command,
+        started_at=started_at,
+        finished_at=finished_at,
+        exit_code=result.returncode,
+        build_mode=build_mode,
+    )
 
 def clean_module(module: Module, verbose: bool = False) -> bool:
     print(f"  {color('▸', Colors.YELLOW)} Cleaning {module.name}...")
@@ -483,8 +583,9 @@ def collect_system_info() -> str:
 
 
 def build_diagnostic_report(
-    results: list[tuple[str, bool, float, str, Optional[str]]],
+    results: list[ModuleBuildResult],
     commit_id: str,
+    module_timings: Optional[list[dict[str, object]]] = None,
     logd_relpaths: Optional[list[str]] = None,
     password: Optional[str] = None,
     logd_error: Optional[str] = None,
@@ -517,17 +618,18 @@ def build_diagnostic_report(
             if decrypt_target and password else None
         ),
         "total_modules": len(results),
-        "passed": sum(1 for _, s, _, _, _ in results if s),
-        "failed": sum(1 for _, s, _, _, _ in results if not s),
+        "passed": sum(1 for result in results if result.success),
+        "failed": sum(1 for result in results if not result.success),
+        "module_timings": module_timings if module_timings is not None else [result.timing_entry() for result in results],
         "modules": [
             {
-                "name": name,
-                "status": "PASS" if success else "FAIL",
-                "elapsed_seconds": round(elapsed, 3),
-                "artifact": binary,
-                "output": output,
+                "name": result.name,
+                "status": "PASS" if result.success else "FAIL",
+                "elapsed_seconds": round(result.elapsed, 3),
+                "artifact": result.binary,
+                "output": result.output,
             }
-            for name, success, elapsed, output, binary in results
+            for result in results
         ],
         "pr_note": (
             (f"Include the encrypted diagnostic logd artifact(s): {', '.join(logd_relpaths)}. " if logd_relpaths else "Encrypted diagnostic logd artifact was not created; include this JSON report showing why. ")
@@ -593,7 +695,7 @@ def commit_diagnostic_artifacts(paths: list[Path], commit_id: str) -> bool:
 
 
 def generate_logd(
-    results: list[tuple[str, bool, float, str, Optional[str]]],
+    results: list[ModuleBuildResult],
     verbose: bool = False,
 ) -> bool:
     logd_path, metadata_path, commit_id = diagnostic_paths_for_commit()
@@ -640,30 +742,30 @@ def generate_logd(
             "=" * 50,
             f"generated_at: {datetime.datetime.now(datetime.timezone.utc).isoformat()}",
             f"total_modules: {len(results)}",
-            f"passed: {sum(1 for _, s, _, _, _ in results if s)}",
-            f"failed: {sum(1 for _, s, _, _, _ in results if not s)}",
+            f"passed: {sum(1 for result in results if result.success)}",
+            f"failed: {sum(1 for result in results if not result.success)}",
             "",
             "module results:",
         ]
-        for name, success, elapsed, _, binary in results:
+        for result in results:
             summary_lines.append(
-                f"  {name}: {'PASS' if success else 'FAIL'} ({elapsed:.2f}s)"
-                f"{f' [{binary}]' if binary else ''}"
+                f"  {result.name}: {'PASS' if result.success else 'FAIL'} ({result.elapsed:.2f}s)"
+                f"{f' [{result.binary}]' if result.binary else ''}"
             )
         (safe_dir / "build-summary.txt").write_text(
             "\n".join(summary_lines), encoding="utf-8"
         )
 
         log_lines = []
-        for name, success, elapsed, output, binary in results:
+        for result in results:
             log_lines.append(
-                f"\n{'=' * 50}\n{name} ({'PASS' if success else 'FAIL'}, {elapsed:.2f}s)\n"
+                f"\n{'=' * 50}\n{result.name} ({'PASS' if result.success else 'FAIL'}, {result.elapsed:.2f}s)\n"
                 f"{'=' * 50}"
             )
-            if binary:
-                log_lines.append(f"artifact: {binary}")
-            if output:
-                log_lines.append(output)
+            if result.binary:
+                log_lines.append(f"artifact: {result.binary}")
+            if result.output:
+                log_lines.append(result.output)
         (safe_dir / "build.log").write_text("\n".join(log_lines), encoding="utf-8")
 
         sr = subprocess.run(
@@ -747,15 +849,20 @@ def generate_logd(
         shutil.rmtree(workspace, ignore_errors=True)
 
 
-def print_summary(results: list[tuple[str, bool, float, str, Optional[str]]]):
+def print_summary(results: list[ModuleBuildResult]):
     print(f"  {color('Build Summary', Colors.BOLD)}")
 
     total = len(results)
-    passed = sum(1 for _, s, _, _, _ in results if s)
+    passed = sum(1 for result in results if result.success)
     failed = total - passed
-    total_time = sum(t for _, _, t, _, _ in results)
+    total_time = sum(result.elapsed for result in results)
 
-    for name, success, elapsed, output, binary in results:
+    for result in results:
+        name = result.name
+        success = result.success
+        elapsed = result.elapsed
+        output = result.output
+        binary = result.binary
         status_icon = color("✓", Colors.GREEN) if success else color("✗", Colors.RED)
         status_text = color("PASS", Colors.GREEN) if success else color("FAIL", Colors.RED)
         time_str = f"{elapsed:.1f}s" if elapsed < 60 else f"{elapsed / 60:.1f}m"
@@ -775,6 +882,23 @@ def print_summary(results: list[tuple[str, bool, float, str, Optional[str]]]):
           f"{color(str(passed) + ' passed', Colors.GREEN)}, "
           f"{color(str(failed) + ' failed', Colors.RED)}, "
           f"{total_time:.1f}s total")
+
+
+def print_timing_summary(results: list[ModuleBuildResult]) -> None:
+    print(f"\n  {color('Slowest Module Timings', Colors.BOLD)}")
+    for result in sorted(results, key=lambda item: item.elapsed, reverse=True):
+        status_text = color("PASS", Colors.GREEN) if result.success else color("FAIL", Colors.RED)
+        print(
+            f"  {result.name:<20} {result.elapsed:>8.3f}s  "
+            f"{status_text}  {result.build_mode}  exit={result.exit_code}"
+        )
+
+
+def write_timings_json(path: Path, results: list[ModuleBuildResult]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    timings = [result.timing_entry() for result in results]
+    path.write_text(json.dumps(timings, indent=2) + "\n", encoding="utf-8")
+    print(f"  {color('✓', Colors.GREEN)} Wrote module timings to {path}")
 
 def main():
     parser = argparse.ArgumentParser(
@@ -813,6 +937,11 @@ Diagnostic bundle:
     parser.add_argument(
         "--list", action="store_true",
         help="List available modules and exit",
+    )
+    parser.add_argument(
+        "--timings-json",
+        type=Path,
+        help="Write module timing entries to the specified JSON file",
     )
 
     args = parser.parse_args()
@@ -884,25 +1013,47 @@ Diagnostic bundle:
         blocker = f"{ENCRYPTLY_BLOCKER_MESSAGE} {encryptly_message}"
         print(f"  {color('✗ encryptly cannot run', Colors.RED)}")
         print(f"  {color('BLOCKER:', Colors.RED)} {blocker}")
-        results = [("encryptly-preflight", False, elapsed, blocker, None)]
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        results = [
+            ModuleBuildResult(
+                name="encryptly-preflight",
+                language="diagnostic",
+                success=False,
+                elapsed=elapsed,
+                output=blocker,
+                binary=None,
+                command=["encryptly", "pack"],
+                started_at=now,
+                finished_at=now,
+                exit_code=1,
+                build_mode="preflight",
+            )
+        ]
+        if args.timings_json:
+            write_timings_json(args.timings_json, results)
+        print_timing_summary(results)
         generate_logd(results, args.verbose)
         return 1
     print(f"  {color('✓ encryptly runs', Colors.GREEN)}")
 
     print(f"\n  {color(f'Building {len(selected)} module(s) | release={args.release}', Colors.GRAY)}")
 
-    results: list[tuple[str, bool, float, str, Optional[str]]] = []
+    results: list[ModuleBuildResult] = []
 
     for module in selected:
-        success, elapsed, output = build_module(module, args.release, args.verbose)
-        binary = verify_binary(module) if success else None
-        results.append((module.name, success, elapsed, output, binary))
+        result = build_module(module, args.release, args.verbose)
+        result.binary = verify_binary(module) if result.success else None
+        results.append(result)
 
     print_summary(results)
+    print_timing_summary(results)
+
+    if args.timings_json:
+        write_timings_json(args.timings_json, results)
 
     diagnostics_ok = generate_logd(results, args.verbose)
 
-    return 0 if diagnostics_ok and all(r[1] for r in results) else 1
+    return 0 if diagnostics_ok and all(result.success for result in results) else 1
 
 if __name__ == "__main__":
     sys.exit(main())
