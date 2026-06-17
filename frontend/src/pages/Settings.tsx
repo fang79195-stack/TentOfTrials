@@ -1,4 +1,5 @@
 import React from 'react';
+import { withErrorBoundary } from '../components/ErrorBoundary';
 
 const settingsSections = [
   {
@@ -117,4 +118,4 @@ const Settings: React.FC = () => {
   );
 };
 
-export default Settings;
+export default withErrorBoundary(Settings, 'Settings');

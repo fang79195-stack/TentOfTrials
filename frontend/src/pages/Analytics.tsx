@@ -1,4 +1,5 @@
 import React from 'react';
+import { withErrorBoundary } from '../components/ErrorBoundary';
 
 const metricPlaceholders = [
   { id: 'requests', label: 'Request Volume', type: 'line' },
@@ -61,4 +62,4 @@ const Analytics: React.FC = () => {
   );
 };
 
-export default Analytics;
+export default withErrorBoundary(Analytics, 'Analytics');

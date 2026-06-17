@@ -1,5 +1,6 @@
 import React from 'react';
 import { useDashboardStats } from '../hooks';
+import { withErrorBoundary } from '../components/ErrorBoundary';
 
 const statCards = [
   { key: 'totalUsers', label: 'Total Users', color: '#4f46e5' },
@@ -78,4 +79,4 @@ const Dashboard: React.FC = () => {
   );
 };
 
-export default Dashboard;
+export default withErrorBoundary(Dashboard, 'Dashboard');
